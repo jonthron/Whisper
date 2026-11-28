@@ -111,6 +111,10 @@ private:
 		uint64_t startTime;
 		int64_t mediaDuration;
 		CString errorMessage;
+		// Incremental output: the file is written segment by segment while transcribing,
+		// so the result survives a hang or a forced exit.
+		CAtlFile* outFile = nullptr;
+		size_t segmentsWritten = 0;
 	};
 	TranscribeArgs transcribeArgs;
 
@@ -121,9 +125,12 @@ private:
 	HRESULT transcribe();
 	void getThreadError();
 	
-	static HRESULT writeTextFile( const Whisper::sSegment* const segments, const size_t length, CAtlFile& file, bool timestamps );
-	static HRESULT writeSubRip( const Whisper::sSegment* const segments, const size_t length, CAtlFile& file );
-	static HRESULT writeWebVTT( const Whisper::sSegment* const segments, const size_t length, CAtlFile& file );
+	// Write the file header (UTF-8 BOM, plus "WEBVTT" for WebVTT)
+	static HRESULT writeHeader( CAtlFile& file, eOutputFormat format );
+	// Write one segment; number is 1-based, used by SubRip
+	static HRESULT writeSegment( const Whisper::sSegment& seg, size_t number, CAtlFile& file, eOutputFormat format );
+	// Append segments [first, end) from the result to the output file
+	HRESULT appendSegments( const Whisper::iTranscribeResult* result, size_t first, size_t end );
 
 	static HRESULT __cdecl newSegmentCallbackStatic( Whisper::iContext* ctx, uint32_t n_new, void* user_data ) noexcept;
 	static HRESULT __cdecl encoderBeginCallback( Whisper::iContext* ctx, void* user_data ) noexcept;

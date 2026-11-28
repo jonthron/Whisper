@@ -257,10 +257,22 @@ void TranscribeDlg::onTranscribe()
 	{
 	case eVisualState::Running:
 		transcribeArgs.visualState = eVisualState::Stopping;
-		transcribeButton.EnableWindow( FALSE );
+		// Keep the button enabled: if the transcribe hangs and never stops, a second click can force quit.
+		transcribeButton.SetWindowText( L"Force quit" );
 		return;
 	case eVisualState::Stopping:
+	{
+		constexpr UINT flags = MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2;
+		CString msg = L"The transcribe has not stopped yet.\n";
+		if( transcribeArgs.format != eOutputFormat::None )
+			msg += L"Subtitles generated so far are already saved to the output file.\n";
+		msg += L"\nQuit the program now?";
+		const int res = MessageBox( msg, L"Force quit", flags );
+		// The transcribe may have finished while the message box was open
+		if( res == IDYES && transcribeArgs.visualState == eVisualState::Stopping )
+			ExitProcess( 1 );
 		return;
+	}
 	}
 
 	// Validate input
@@ -403,8 +415,21 @@ HRESULT TranscribeDlg::transcribe()
 
 	const eOutputFormat format = transcribeArgs.format;
 	CAtlFile outputFile;
+	transcribeArgs.outFile = nullptr;
+	transcribeArgs.segmentsWritten = 0;
 	if( format != eOutputFormat::None )
-		CHECK( outputFile.Create( transcribeArgs.pathOutput, GENERIC_WRITE, 0, CREATE_ALWAYS ) );
+	{
+		// FILE_SHARE_READ: the partial file can be opened in another program while transcribing
+		CHECK( outputFile.Create( transcribeArgs.pathOutput, GENERIC_WRITE, FILE_SHARE_READ, CREATE_ALWAYS ) );
+		CHECK( writeHeader( outputFile, format ) );
+		transcribeArgs.outFile = &outputFile;
+	}
+	// Make sure the callback never touches the file after this function returns
+	struct ResetOutFile
+	{
+		TranscribeArgs& a;
+		~ResetOutFile() { a.outFile = nullptr; }
+	} resetOutFile{ transcribeArgs };
 
 	transcribeArgs.resultFlags = eResultFlags::Timestamps | eResultFlags::Tokens;
 
@@ -438,26 +463,16 @@ HRESULT TranscribeDlg::transcribe()
 	if( format == eOutputFormat::None )
 		return S_OK;
 
+	// Segments were already written by newSegmentCallback as they arrived.
+	// Write any remaining segments the callback might have missed.
 	CComPtr<iTranscribeResult> result;
 	CHECK_EX( context->getResults( transcribeArgs.resultFlags, &result ) );
 
 	sTranscribeLength len;
 	CHECK_EX( result->getSize( len ) );
-	const sSegment* const segments = result->getSegments();
-
-	switch( format )
-	{
-	case eOutputFormat::Text:
-		return writeTextFile( segments, len.countSegments, outputFile, false );
-	case eOutputFormat::TextTimestamps:
-		return writeTextFile( segments, len.countSegments, outputFile, true );
-	case eOutputFormat::SubRip:
-		return writeSubRip( segments, len.countSegments, outputFile );
-	case eOutputFormat::WebVTT:
-		return writeWebVTT( segments, len.countSegments, outputFile );
-	default:
-		return E_FAIL;
-	}
+	if( len.countSegments > transcribeArgs.segmentsWritten )
+		CHECK_EX( appendSegments( result, transcribeArgs.segmentsWritten, len.countSegments ) );
+	return S_OK;
 }
 
 #undef CHECK_EX
@@ -503,73 +518,70 @@ namespace
 using Whisper::sSegment;
 
 
-HRESULT TranscribeDlg::writeTextFile( const sSegment* const segments, const size_t length, CAtlFile& file, bool timestamps )
+HRESULT TranscribeDlg::writeHeader( CAtlFile& file, eOutputFormat format )
 {
-	using namespace Whisper;
 	CHECK( writeUtf8Bom( file ) );
-	CStringA line;
-	for( size_t i = 0; i < length; i++ )
+	if( format == eOutputFormat::WebVTT )
 	{
-		const sSegment& seg = segments[ i ];
-
-		if( timestamps )
-		{
-			line = "[";
-			printTime( line, seg.time.begin );
-			line += " --> ";
-			printTime( line, seg.time.end );
-			line += "]  ";
-		}
-		else
-			line = "";
-
-		line += skipBlank( seg.text );
-		line += "\r\n";
+		CStringA line = "WEBVTT\r\n\r\n";
 		CHECK( write( file, line ) );
 	}
 	return S_OK;
 }
 
-HRESULT TranscribeDlg::writeSubRip( const sSegment* const segments, const size_t length, CAtlFile& file )
+HRESULT TranscribeDlg::writeSegment( const sSegment& seg, size_t number, CAtlFile& file, eOutputFormat format )
 {
-	CHECK( writeUtf8Bom( file ) );
 	CStringA line;
-	for( size_t i = 0; i < length; i++ )
+	switch( format )
 	{
-		const sSegment& seg = segments[ i ];
-
-		line.Format( "%zu\r\n", i + 1 );
+	case eOutputFormat::Text:
+		line = skipBlank( seg.text );
+		line += "\r\n";
+		break;
+	case eOutputFormat::TextTimestamps:
+		line = "[";
+		printTime( line, seg.time.begin );
+		line += " --> ";
+		printTime( line, seg.time.end );
+		line += "]  ";
+		line += skipBlank( seg.text );
+		line += "\r\n";
+		break;
+	case eOutputFormat::SubRip:
+		line.Format( "%zu\r\n", number );
 		printTime( line, seg.time.begin, true );
 		line += " --> ";
 		printTime( line, seg.time.end, true );
 		line += "\r\n";
 		line += skipBlank( seg.text );
 		line += "\r\n\r\n";
-		CHECK( write( file, line ) );
-	}
-	return S_OK;
-}
-
-HRESULT TranscribeDlg::writeWebVTT( const sSegment* const segments, const size_t length, CAtlFile& file )
-{
-	CHECK( writeUtf8Bom( file ) );
-	CStringA line;
-	line = "WEBVTT\r\n\r\n";
-	CHECK( write( file, line ) );
-
-	for( size_t i = 0; i < length; i++ )
-	{
-		const sSegment& seg = segments[ i ];
-		line = "";
-
+		break;
+	case eOutputFormat::WebVTT:
 		printTime( line, seg.time.begin, false );
 		line += " --> ";
 		printTime( line, seg.time.end, false );
 		line += "\r\n";
 		line += skipBlank( seg.text );
 		line += "\r\n\r\n";
-		CHECK( write( file, line ) );
+		break;
+	default:
+		return E_FAIL;
 	}
+	return write( file, line );
+}
+
+HRESULT TranscribeDlg::appendSegments( const Whisper::iTranscribeResult* result, size_t first, size_t end )
+{
+	CAtlFile* const file = transcribeArgs.outFile;
+	if( nullptr == file )
+		return S_OK;
+	const sSegment* const segments = result->getSegments();
+	for( size_t i = first; i < end; i++ )
+	{
+		transcribeArgs.segmentsWritten++;
+		CHECK( writeSegment( segments[ i ], transcribeArgs.segmentsWritten, *file, transcribeArgs.format ) );
+	}
+	// WriteFile hands the data to the OS right away, so it survives a forced exit of this process
 	return S_OK;
 }
 
@@ -578,7 +590,20 @@ inline HRESULT TranscribeDlg::newSegmentCallback( Whisper::iContext* ctx, uint32
 	using namespace Whisper;
 	CComPtr<iTranscribeResult> result;
 	CHECK( ctx->getResults( transcribeArgs.resultFlags, &result ) );
-	return logNewSegments( result, n_new );
+	const HRESULT hrLog = logNewSegments( result, n_new );
+
+	// Save the new segments to the output file right away
+	if( nullptr != transcribeArgs.outFile && n_new > 0 )
+	{
+		sTranscribeLength len;
+		if( SUCCEEDED( result->getSize( len ) ) && len.countSegments >= n_new )
+		{
+			const HRESULT hrWrite = appendSegments( result, len.countSegments - n_new, len.countSegments );
+			if( FAILED( hrWrite ) )
+				logError( u8"Failed to write subtitles to the output file, HRESULT 0x%08X", (uint32_t)hrWrite );
+		}
+	}
+	return hrLog;
 }
 
 HRESULT __cdecl TranscribeDlg::newSegmentCallbackStatic( Whisper::iContext* ctx, uint32_t n_new, void* user_data ) noexcept
@@ -613,7 +638,11 @@ void TranscribeDlg::onWmClose()
 	}
 
 	constexpr UINT flags = MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2;
-	const int res = this->MessageBox( L"Transcribe is in progress.\nDo you want to quit anyway?", L"Confirm exit", flags );
+	CString msg = L"Transcribe is in progress.\n";
+	if( transcribeArgs.format != eOutputFormat::None )
+		msg += L"Subtitles generated so far are already saved to the output file.\n";
+	msg += L"\nDo you want to quit anyway?";
+	const int res = this->MessageBox( msg, L"Confirm exit", flags );
 	if( res != IDYES )
 		return;
 
