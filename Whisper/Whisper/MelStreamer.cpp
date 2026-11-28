@@ -12,11 +12,16 @@ MelStreamer::MelStreamer( const Filters& filters, ProfileCollection& prof, const
 void MelStreamer::dropOldChunks( size_t off )
 {
 	const bool stereo = reader.outputsStereo();
+	// At the end of the stream, queueMel is padded with silent chunks which have no matching PCM chunks,
+	// so the PCM queues can be shorter than queueMel. Calling pop_front() on an empty std::deque is undefined behavior:
+	// it corrupts the size of the deque, and the destructor then loops practically forever (the transcribe hangs at the end).
 	for( size_t i = streamStartOffset; i < off; i++ )
 	{
-		queuePcmMono.pop_front();
-		queueMel.pop_front();
-		if( stereo )
+		if( !queuePcmMono.empty() )
+			queuePcmMono.pop_front();
+		if( !queueMel.empty() )
+			queueMel.pop_front();
+		if( stereo && !queuePcmStereo.empty() )
 			queuePcmStereo.pop_front();
 	}
 	streamStartOffset = off;

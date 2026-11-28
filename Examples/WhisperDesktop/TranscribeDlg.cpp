@@ -251,6 +251,27 @@ void TranscribeDlg::transcribeError( LPCTSTR text, HRESULT hr )
 	reportError( m_hWnd, text, L"Unable to transcribe audio", hr );
 }
 
+// Start a new instance of this program, then terminate the current one.
+// The new instance loads the model automatically and opens this dialog with the same settings,
+// so a hung transcribe can be abandoned without restarting the program manually.
+static void restartProcess()
+{
+	wchar_t path[ MAX_PATH * 4 ];
+	const DWORD len = GetModuleFileNameW( nullptr, path, (DWORD)std::size( path ) );
+	if( len > 0 && len < std::size( path ) )
+	{
+		STARTUPINFOW si = {};
+		si.cb = sizeof( si );
+		PROCESS_INFORMATION pi = {};
+		if( CreateProcessW( path, nullptr, nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi ) )
+		{
+			CloseHandle( pi.hThread );
+			CloseHandle( pi.hProcess );
+		}
+	}
+	ExitProcess( 1 );
+}
+
 void TranscribeDlg::onTranscribe()
 {
 	switch( transcribeArgs.visualState )
@@ -266,11 +287,11 @@ void TranscribeDlg::onTranscribe()
 		CString msg = L"The transcribe has not stopped yet.\n";
 		if( transcribeArgs.format != eOutputFormat::None )
 			msg += L"Subtitles generated so far are already saved to the output file.\n";
-		msg += L"\nQuit the program now?";
+		msg += L"\nRestart the program now?";
 		const int res = MessageBox( msg, L"Force quit", flags );
 		// The transcribe may have finished while the message box was open
 		if( res == IDYES && transcribeArgs.visualState == eVisualState::Stopping )
-			ExitProcess( 1 );
+			restartProcess();
 		return;
 	}
 	}
